@@ -1107,6 +1107,8 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
       // unicode Regex counts emoji as 1 char; spread into array for proper count (used multiple times below)
       const lLength = [...match[0]].length - 1;
       let rDelim, rLength, delimTotal = lLength, midDelimTotal = 0;
+      // Runs skipped by rules 9-10 that can still open: [run length, unused, end]
+      const midRuns: [number, number, number][] = [];
 
       // Rules 9-10 count the whole run, and also apply when the opener could
       // close as well (`a*b**`, where `*` is both left- and right-flanking).
@@ -1138,14 +1140,42 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
         if (match[3] || match[4]) { // found another Left Delim
           delimTotal += rLength;
           continue;
-        } else if (match[5] || match[6] || (openerCanClose && closesRun)) { // either Left or Right Delim
-          if (runLength % 3 && !((runLength + rLength) % 3)) { // CommonMark Emphasis Rules 9-10
+        }
+
+        // A run skipped below by rules 9-10 can still open, and it is nearer
+        // than this run, so it takes this closer first (`*a:**(b)**`).
+        // Rules 9-10 use the lengths of the whole runs. Delimiters of the
+        // other kind in between may pair around such a run and take it out
+        // (`__***_(**_`), which is not tracked here, so leave those alone.
+        const closerRunLength = rLength;
+        let midClosed = 0;
+        if (midRuns.length && !maskedSrc.slice(midRuns[0][2], match.index + 1).includes(delimChar === '*' ? '_' : '*')) {
+          for (let i = midRuns.length - 1; i >= 0 && rLength; i--) {
+            const [midRun, midLeft, midEnd] = midRuns[i];
+            if (!((midRun + closerRunLength) % 3) && (midRun % 3 || closerRunLength % 3)) continue;
+            const closed = Math.min(midLeft, rLength);
+            midClosed += closed;
+            rLength -= closed;
+            // Runs between that opener and this closer can no longer pair
+            for (let j = i; j < midRuns.length; j++) midDelimTotal -= midRuns[j][1];
+            midRuns.length = i;
+            if (midLeft > closed) {
+              midRuns.push([midRun, midLeft - closed, midEnd]);
+              midDelimTotal += midLeft - closed;
+            }
+          }
+          if (!rLength) continue;
+        }
+
+        if (match[5] || match[6] || (openerCanClose && closesRun)) { // either Left or Right Delim
+          if (runLength % 3 && !((runLength + closerRunLength) % 3)) { // CommonMark Emphasis Rules 9-10
             if (midRun && (match[5] || match[6])) {
               // A delimiter that can also open and cannot close this run
               // opens its own span; a later closer pairs with it, not with a
               // mid-run opener (`**a*a*` must be `**a<em>a</em>`).
               break;
             }
+            if (!this.options.pedantic && (match[5] || match[6])) midRuns.push([closerRunLength, rLength, match.index + match[0].length]);
             midDelimTotal += rLength;
             continue;
           }
@@ -1159,7 +1189,7 @@ export class _Tokenizer<ParserOutput = string, RendererOutput = string> {
         rLength = Math.min(rLength, rLength + delimTotal + midDelimTotal);
         // char length can be >1 for unicode characters;
         const lastCharLength = [...match[0]][0].length;
-        const raw = src.slice(0, lLength + match.index + lastCharLength + rLength);
+        const raw = src.slice(0, lLength + match.index + lastCharLength + midClosed + rLength);
 
         // Create `em` if smallest delimiter has odd char count. *a***
         if (Math.min(lLength, rLength) % 2) {
